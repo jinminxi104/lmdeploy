@@ -90,7 +90,16 @@ class DlinferAttentionImpl(AttentionImpl[DlinferAttentionMetadata]):
         quant_bits = attn_metadata.quant_policy
         cu_seq_lens_kv = attn_metadata.cu_seq_lens_kv
 
-        if attn_metadata.quant_meta is not None:
+        if quant_bits in (4, 8):
+            # Ascend dynamic KV quantization writes one scale for every cached
+            # token and KV head.  These tensors come from the third and fourth
+            # entries of past_key_value and must not be replaced by legacy
+            # per-layer calibration metadata.
+            if k_scales_zeros is None or v_scales_zeros is None:
+                raise ValueError('dynamic INT4/INT8 KV cache requires scale cache tensors')
+            kv_scales = k_scales_zeros
+            kv_zeros = v_scales_zeros
+        elif attn_metadata.quant_meta is not None:
             k_scales_zeros = [next(attn_metadata.quant_meta['k_scales']),
                               next(attn_metadata.quant_meta['k_zeros'])
                               ] if 'k_scales' in attn_metadata.quant_meta else []

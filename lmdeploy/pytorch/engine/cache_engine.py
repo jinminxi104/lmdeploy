@@ -132,7 +132,8 @@ class CacheEngine:
             if self.cache_config.device_type in ['cuda']:
                 self.kv_cache_dtype = torch.uint8
             elif self.cache_config.device_type in ['ascend', 'npu']:
-                self.kv_cache_dtype = torch.int8
+                self.kv_cache_dtype = torch.int8 if cache_config.quant_policy in \
+                    (QuantPolicy.INT4, QuantPolicy.INT8) else torch.uint8
             else:
                 raise ValueError(f'unsupported device_type {self.cache_config.device_type}')
 
@@ -256,7 +257,8 @@ class CacheEngine:
         if _is_fp8_quant_policy(cache_config.quant_policy):
             dtype = _get_fp8_cache_dtype(cache_config.quant_policy)
         elif cache_config.quant_policy in (QuantPolicy.INT4, QuantPolicy.INT8, QuantPolicy.TURBO_QUANT):
-            dtype = torch.uint8
+            dtype = torch.int8 if cache_config.device_type in ['ascend', 'npu'] and \
+                cache_config.quant_policy in (QuantPolicy.INT4, QuantPolicy.INT8) else torch.uint8
         return CacheDesc(shape=shape, dtype=dtype)
 
     @classmethod
@@ -277,7 +279,8 @@ class CacheEngine:
         if _is_fp8_quant_policy(cache_config.quant_policy):
             dtype = _get_fp8_cache_dtype(cache_config.quant_policy)
         elif cache_config.quant_policy in (QuantPolicy.INT4, QuantPolicy.INT8, QuantPolicy.TURBO_QUANT):
-            dtype = torch.uint8
+            dtype = torch.int8 if cache_config.device_type in ['ascend', 'npu'] and \
+                cache_config.quant_policy in (QuantPolicy.INT4, QuantPolicy.INT8) else torch.uint8
         return CacheDesc(shape=shape, dtype=dtype)
 
     @classmethod
@@ -291,6 +294,22 @@ class CacheEngine:
             # per-token scale/zero cache tensors.
             return []
 
+        is_ascend_dynamic_int8 = cache_config.device_type in ['ascend', 'npu'] and \
+            cache_config.quant_policy == QuantPolicy.INT8
+        is_ascend_dynamic_int4 = cache_config.device_type in ['ascend', 'npu'] and \
+            cache_config.quant_policy == QuantPolicy.INT4
+        if is_ascend_dynamic_int8:
+            return [
+                CacheDesc(shape=k_cache_desc.shape[:-1] + [1], dtype=torch.float32),
+                CacheDesc(shape=v_cache_desc.shape[:-1] + [1], dtype=torch.float32),
+            ]
+        if is_ascend_dynamic_int4:
+            # Two FP16 groups per K/V head use the same scale bytes as one
+            # FP32 scale while improving INT4 quality.
+            return [
+                CacheDesc(shape=k_cache_desc.shape[:-1] + [2], dtype=torch.float16),
+                CacheDesc(shape=v_cache_desc.shape[:-1] + [2], dtype=torch.float16),
+            ]
         dtype = model_config.dtype
         # For quant_policy==QuantPolicy.TURBO_QUANT, K uses 4-bit quantization (has MSE norm and QJL norm),
         # V uses 2-bit quantization (only has MSE norm)

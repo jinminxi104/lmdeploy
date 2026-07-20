@@ -1,11 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-import itertools
 import math
-import os
-import re
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -68,51 +64,6 @@ class DistMeta:
     ep_rank: int
     tp_group: torch.distributed.ProcessGroup
     ep_group: torch.distributed.ProcessGroup
-
-
-class AscendKVQuantMeta:
-    has_set_value: bool = False
-    quant_meta: dict = {}
-
-    @classmethod
-    def set_value(cls, device: str, dtype: torch.dtype, record_file: str, total_layers: int):
-        with open(record_file) as file:
-            data = file.read()
-        scale_offset_pairs = re.findall(r'scale:\s*([\d\.\-]+)\s*offset:\s*(-?\d+)', data)
-        scale_offset_pairs = [(float(scale), float(offset)) for scale, offset in scale_offset_pairs]
-        k_scales, v_scales, kv_scales = [], [], []
-        k_zeros, v_zeros, kv_zeros = [], [], []
-        if len(scale_offset_pairs) == total_layers:
-            for scale, offset in scale_offset_pairs:
-                k_scales.append(torch.tensor([scale], device=device, dtype=dtype))
-                v_scales.append(torch.tensor([scale], device=device, dtype=dtype))
-                kv_scales.append(torch.tensor([scale, scale], device=device, dtype=dtype))
-                k_zeros.append(torch.tensor([offset], device=device, dtype=dtype))
-                v_zeros.append(torch.tensor([offset], device=device, dtype=dtype))
-                kv_zeros.append(torch.tensor([offset, offset], device=device, dtype=dtype))
-        elif len(scale_offset_pairs) == total_layers * 2:
-            for i in range(total_layers):
-                scale_k, offset_k = scale_offset_pairs[2 * i]
-                scale_v, offset_v = scale_offset_pairs[2 * i + 1]
-                k_scales.append(torch.tensor([scale_k], device=device, dtype=dtype))
-                v_scales.append(torch.tensor([scale_v], device=device, dtype=dtype))
-                kv_scales.append(torch.tensor([scale_k, scale_v], device=device, dtype=dtype))
-                k_zeros.append(torch.tensor([offset_k], device=device, dtype=dtype))
-                v_zeros.append(torch.tensor([offset_v], device=device, dtype=dtype))
-                kv_zeros.append(torch.tensor([offset_k, offset_v], device=device, dtype=dtype))
-        else:
-            raise ValueError(f'num of scale_offset_pairs({len(scale_offset_pairs)}) '
-                             f'must match num of total_layers({total_layers})')
-
-        cls.quant_meta.update({
-            'k_scales': itertools.cycle(k_scales),
-            'k_zeros': itertools.cycle(k_zeros),
-            'v_scales': itertools.cycle(v_scales),
-            'v_zeros': itertools.cycle(v_zeros),
-            'kv_scales': itertools.cycle(kv_scales),
-            'kv_zeros': itertools.cycle(kv_zeros)
-        })
-        cls.has_set_value = True
 
 
 class AscendOpsBackend(DlinferOpsBackend):
@@ -259,7 +210,10 @@ class AscendOpsBackend(DlinferOpsBackend):
                     attention_mask.append(
                         torch.triu(torch.ones(max_q_seq_len,
                                               max_kv_seq_len,
-                                              dtype=step_context.kv_caches[0][0].dtype,
+                                              # No-cache prefill attends over
+                                              # BF16 model states, not the
+                                              # backing KV-cache payload.
+                                              dtype=step_context.model_config.dtype,
                                               device=step_context.block_offsets.device),
                                    diagonal=max_kv_seq_len - max_q_seq_len + 1))
                 else:
@@ -395,18 +349,11 @@ class AscendOpsBackend(DlinferOpsBackend):
                                                                                    max_kv_seq_len)
         q_seqlens_cpu = update_q_seqlens(is_decoding, is_prefill_no_cache, q_seqlens_cpu)
 
-        if not cls.enable_graph and step_context.kv_quant_policy == 8:
-            record_file = os.getenv('ASCEND_QUANT_RECORD_FILE')
-            assert record_file, 'please specify valid ASCEND_QUANT_RECORD_FILE'
-            path = Path(record_file)
-            is_path = path.is_absolute() or path.is_relative_to('/')
-            exists = path.exists()
-            if not (is_path and exists):
-                raise ValueError('please specify valid ASCEND_QUANT_RECORD_FILE')
-            if not AscendKVQuantMeta.has_set_value:
-                total_layers = len(step_context.kv_caches)
-                AscendKVQuantMeta.set_value(step_context.block_offsets.device, step_context.model_config.dtype,
-                                            record_file, total_layers)
+        if step_context.kv_quant_policy in (4, 8):
+            if cls.enable_graph:
+                raise ValueError('dynamic INT4/INT8 KV cache currently supports eager mode only')
+            if step_context.kv_quant_policy == 8 and block_size % 32:
+                raise ValueError('dynamic int8 KV cache requires kernel_block_size divisible by 32')
 
         cu_seqlens = None
         has_initial_state = None
@@ -474,7 +421,7 @@ class AscendOpsBackend(DlinferOpsBackend):
             max_q_seq_len=max_q_seq_len,
             max_kv_seq_len=max_kv_seq_len,
             quant_policy=step_context.kv_quant_policy,
-            quant_meta=AscendKVQuantMeta.quant_meta,
+            quant_meta=None,
             has_initial_state=has_initial_state,
             is_multi_token_decoding=is_multi_token_decoding,
             spec_conv_offsets=spec_conv_offsets,
