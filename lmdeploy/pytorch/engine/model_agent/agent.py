@@ -38,6 +38,15 @@ from .profiler import AgentProfiler
 logger = get_logger('lmdeploy')
 
 
+def _format_debug_tensor_range(tensor: torch.Tensor | None):
+    if tensor is None:
+        return 'None'
+    if tensor.numel() == 0:
+        return f'shape={tuple(tensor.shape)} empty'
+    flat = tensor.detach().view(-1)
+    return f'shape={tuple(tensor.shape)} min={flat.min().item()} max={flat.max().item()}'
+
+
 @dataclass
 class SleepWakeupState:
     to_sleep: asyncio.Event = field(default_factory=asyncio.Event)
@@ -414,6 +423,7 @@ class BaseModelAgent:
                                            device=device)
         # sleep wakeup state
         self.state: SleepWakeupState = SleepWakeupState()
+        self._debug_log_next_real_forward_after_wakeup = False
 
         # decoding inputs
         self.step_inputs = StepInputs()
@@ -1124,6 +1134,21 @@ class BaseModelAgent:
             self.spec_agent.build_cache_engine(self.cache_stream)
 
     def _forward_impl(self, inputs: ModelInputs):
+        if self._debug_log_next_real_forward_after_wakeup and not inputs.is_dummy:
+            logger.info(
+                'LMDeploy first real forward after wakeup rank[%s]: is_decoding=%s batch=%s input_tokens=%s '
+                'seq=%s history=%s ignored=%s state_offsets=%s sleeping=%s',
+                self.rank,
+                inputs.is_decoding,
+                inputs.seq_length.numel(),
+                inputs.input_ids.numel(),
+                _format_debug_tensor_range(inputs.seq_length),
+                _format_debug_tensor_range(inputs.history_lengths),
+                _format_debug_tensor_range(inputs.num_ignored_history),
+                _format_debug_tensor_range(inputs.state_offsets),
+                self.state.is_sleeping,
+            )
+            self._debug_log_next_real_forward_after_wakeup = False
         output = model_forward(
             self.patched_model,
             inputs,
@@ -1205,6 +1230,7 @@ class BaseModelAgent:
     @torch.inference_mode()
     async def sleep(self, level: int = 1):
         """Sleep."""
+        logger.error(f'llmdelopy ModelAgent rank[{self.rank}] sleep.')
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
@@ -1220,6 +1246,7 @@ class BaseModelAgent:
     @torch.inference_mode()
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
+        logger.error(f'llmdelopy ModelAgent rank[{self.rank}] wakeup with tags={tags}.')
         if tags is None:
             tags = ['weights', 'kv_cache']
         if 'weights' in tags:
@@ -1237,6 +1264,8 @@ class BaseModelAgent:
 
         if 'kv_cache' in tags:
             self.build_cache_engine()
+            self._debug_log_next_real_forward_after_wakeup = True
+            self.warmup()
             # wake up signal
             self.state.is_sleeping = False
             if self.dist_config.dp > 1:

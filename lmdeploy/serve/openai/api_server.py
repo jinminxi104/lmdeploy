@@ -1171,7 +1171,6 @@ def update_params(request: UpdateParamsRequest, raw_request: Request = None):
     VariableInterface.async_engine.engine.update_params(request)
     return JSONResponse(content=None)
 
-
 @router.post('/sleep', dependencies=[Depends(validate_json_request)])
 async def sleep(raw_request: Request = None):
     level = raw_request.query_params.get('level', '1')

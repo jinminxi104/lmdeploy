@@ -181,6 +181,7 @@ class Engine(EngineBase):
         self.engine_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
 
         self.req_manager = self._bind_request_manager()
+        self._lmdeploy_debug_log_next_request_after_wakeup = False
 
         # create main thread
         self.req_manager.set_main_loop_func(self.async_loop)
@@ -389,6 +390,28 @@ class Engine(EngineBase):
             if sess is None:
                 self._response(req.resp, ResponseType.SESSION_NOT_EXIST)
                 continue
+            if self._lmdeploy_debug_log_next_request_after_wakeup:
+                sampling_param = req.data['sampling_param']
+                metrics = self.get_schedule_metrics()
+                logger.info(
+                    'LMDeploy first request after wakeup: session=%s existing_sequences=%s num_input_ids=%s '
+                    'max_new_tokens=%s preserve_cache=%s with_cache=%s scheduler_sessions=%s waiting=%s '
+                    'ready=%s running=%s hanging=%s free_blocks=%s/%s',
+                    session_id,
+                    len(sess.sequences),
+                    len(req.data['token_ids']),
+                    sampling_param.max_new_tokens,
+                    req.data.get('preserve_cache'),
+                    req.data.get('with_cache'),
+                    len(scheduler.sessions),
+                    scheduler.num_waiting(),
+                    scheduler.num_ready(),
+                    scheduler.num_running(),
+                    len(scheduler.hanging),
+                    getattr(metrics, 'free_blocks', 'n/a'),
+                    getattr(metrics, 'total_blocks', 'n/a'),
+                )
+                self._lmdeploy_debug_log_next_request_after_wakeup = False
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
             if len(sess.sequences) == 0:

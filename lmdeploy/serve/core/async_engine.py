@@ -159,6 +159,38 @@ class AsyncEngine:
         self._build_stat_loggers()
         self.epoch = 0
 
+    def _debug_runtime_state(self, label: str):
+        if self.backend != 'pytorch':
+            return
+
+        serve_sessions = len(self.session_mgr.sessions)
+        scheduler = getattr(self.engine, 'scheduler', None)
+        if scheduler is None:
+            logger.info('LMDeploy runtime %s: serve_sessions=%s scheduler=missing', label, serve_sessions)
+            return
+
+        metrics = self.engine.get_schedule_metrics()
+        free_blocks = getattr(metrics, 'free_blocks', 'n/a')
+        total_blocks = getattr(metrics, 'total_blocks', 'n/a')
+        logger.info(
+            'LMDeploy runtime %s: serve_sessions=%s scheduler_sessions=%s waiting=%s ready=%s running=%s '
+            'hanging=%s migration_waiting=%s migration_done=%s free_blocks=%s/%s sleeping=%s sleeping_tags=%s epoch=%s',
+            label,
+            serve_sessions,
+            len(scheduler.sessions),
+            scheduler.num_waiting(),
+            scheduler.num_ready(),
+            scheduler.num_running(),
+            len(scheduler.hanging),
+            scheduler.num_migration_waiting(),
+            scheduler.num_migration_done(),
+            free_blocks,
+            total_blocks,
+            self.is_sleeping,
+            sorted(self.sleeping_tags),
+            self.epoch,
+        )
+
     def close(self):
         self.session_mgr.clear()
         self.engine.close()
@@ -224,9 +256,11 @@ class AsyncEngine:
                 weights and discard the kv cache. Level 2 sleep will
                 discard both the model weights and the kv cache.
         """
+        self._debug_runtime_state(f'pre-sleep(level={level})')
         self.engine.sleep(level)
         self.sleeping_tags = {'weights', 'kv_cache'}
         self.is_sleeping = True
+        self._debug_runtime_state(f'post-sleep(level={level})')
 
     def wakeup(self, tags: list[str] | None = None):
         """Wake up the model.
@@ -242,12 +276,16 @@ class AsyncEngine:
         if any(tag not in self.sleeping_tags for tag in tags):
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
             return
+        self._debug_runtime_state(f'pre-wakeup(tags={tags})')
         self.engine.wakeup(tags)
+        if 'kv_cache' in tags:
+            setattr(self.engine, '_lmdeploy_debug_log_next_request_after_wakeup', True)
         # for TM backend, sleep/wakeup will reset gateway, therefore we need to rebuild instances
         if self.backend == 'turbomind' and 'kv_cache' in tags:
             self.session_mgr.build_request_handle_pool(self.engine, self.backend_config.max_batch_size)
         self.sleeping_tags = self.sleeping_tags - set(tags)
         self.is_sleeping = bool(self.sleeping_tags)
+        self._debug_runtime_state(f'post-wakeup(tags={tags})')
 
     def _determine_gen_config(self, session, input_ids, gen_config: GenerationConfig | None = None) -> GenerationConfig:
         """Determine the generation configuration."""
